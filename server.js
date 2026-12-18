@@ -46,7 +46,10 @@ app.get('/api/config', (req, res) => res.json({
   rewardsEnabled: rewardsOn(),
   adScriptUrl: process.env.AD_SCRIPT_URL || '',
   adZone: process.env.AD_ZONE || '',
-  adSdkFn: ''
+  vignetteUrl: process.env.AD_VIGNETTE_URL || '',
+  vignetteZone: process.env.AD_VIGNETTE_ZONE || '',
+  directLink: process.env.AD_DIRECT_LINK || '',
+  reloadSeconds: (() => { const r = Number(process.env.AD_RELOAD_SECONDS || 20); return r > 0 ? Math.max(10, r) : 0; })()
 }));
 
 // ---------- Cuentas ----------
