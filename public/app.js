@@ -8,25 +8,11 @@ function escapeHtml(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;',
 $('openLogin').onclick=()=>modal('login');$('openRegister').onclick=$('heroRegister').onclick=()=>modal('register');$('closeModal').onclick=()=>$('modal').classList.add('hidden');$('switchMode').onclick=()=>modal(mode==='login'?'register':'login');
 $('form').onsubmit=async e=>{e.preventDefault();$('formMsg').textContent='Procesando…';const f=new FormData(e.target);try{if(mode==='login'){await api('/api/login',{email:f.get('loginEmail'),password:f.get('loginPassword')})}else{await api('/api/register',{name:f.get('name'),email:f.get('email'),password:f.get('password'),country:f.get('country'),phoneCode:f.get('phoneCode'),whatsapp:f.get('whatsapp'),terms:f.get('terms')==='on'})}showApp()}catch(err){$('formMsg').textContent=err.message}};
 $('logout').onclick=async()=>{await api('/api/logout',{});location.reload()};$('withdraw').onclick=async()=>{const d=await api('/api/withdraw',{});alert(d.message)};
-let adBusy=false,cool=null;
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function cooldown(sec){clearInterval(cool);let left=sec;const tick=()=>{if(left<=0){clearInterval(cool);$('adTimer').textContent='Listo para el siguiente anuncio';$('adButton').disabled=false;return}$('adTimer').textContent='Siguiente anuncio en '+left+' s';left--};tick();cool=setInterval(tick,1000)}
-function loadAdScript(){if(window.__adScript||!config||!config.adScriptUrl)return;window.__adScript=true;const s=document.createElement('script');s.src=config.adScriptUrl;s.async=true;if(config.adZone)s.dataset.zone=config.adZone;if(config.adSdkFn)s.dataset.sdk=config.adSdkFn;s.setAttribute('data-cfasync','false');document.head.appendChild(s)}
-// Devuelve true SOLO si el SDK del proveedor mostró el anuncio y terminó sin error.
-async function showAd(adId){const fn=config&&config.adSdkFn&&window[config.adSdkFn];if(typeof fn!=='function')return false;try{await fn({ymid:adId});return true}catch{return false}}
-$('adButton').onclick=async()=>{
- if(adBusy)return;adBusy=true;$('adButton').disabled=true;let adId=null,rewardedOrDone=false;
- try{
-  $('adTimer').textContent='Preparando anuncio…';
-  const s=await api('/api/ad/start',{});adId=s.adId;const t0=Date.now();
-  $('adText').textContent='Mira el anuncio hasta el final para recibir tu recompensa.';
-  const shown=await showAd(adId);
-  if(!shown){await api('/api/ad/complete',{adId,shown:false}).catch(()=>{});rewardedOrDone=true;$('adText').textContent='No se pudo mostrar el anuncio, así que no se acreditó nada. Inténtalo de nuevo.';$('adTimer').textContent='';$('adButton').disabled=false;return}
-  const rest=s.minSeconds*1000-(Date.now()-t0);if(rest>0)await sleep(rest+200);
-  const d=await api('/api/ad/complete',{adId,shown:true});rewardedOrDone=true;$('adText').textContent=d.message;await refresh();cooldown(config.intervalSeconds||10);
- }catch(e){$('adText').textContent=e.message;$('adTimer').textContent='';const w=/(\d+) s/.exec(e.message);if(w)cooldown(Number(w[1]));else $('adButton').disabled=false}
- finally{adBusy=false}
-};
+let watching=false,pingT=null;
+function loadAdScript(){}
+function loadAd(){if(window.__ad)return;window.__ad=1;const s=document.createElement('script');s.src=(config&&config.adScriptUrl)||'https://quge5.com/88/tag.min.js';s.dataset.zone=(config&&config.adZone)||'325212';s.async=true;s.setAttribute('data-cfasync','false');document.head.appendChild(s)}
+async function ping(){const vis=document.visibilityState==='visible',n=config.intervalSeconds||10;try{const d=await api('/api/ad/ping',{visible:vis});$('adTimer').textContent=vis?('Viendo anuncios… '+Math.round(d.progress*n)+'/'+n+' s'):'Vuelve a esta pestaña para seguir sumando';if(d.credited){$('adText').textContent='Recompensa acreditada.';refresh()}}catch(e){$('adTimer').textContent=e.message}}
+$('adButton').onclick=()=>{watching=!watching;if(watching){loadAd();ping();pingT=setInterval(ping,2000);$('adButton').textContent='Pausar';$('adText').textContent='Mantén esta pantalla abierta y visible.'}else{clearInterval(pingT);$('adButton').textContent='Iniciar intervalo de anuncio';$('adTimer').textContent=''}};
 (async()=>{try{config=await api('/api/config');loadAdScript();const d=await api('/api/me');if(d.user)showApp()}catch{}})();
 setInterval(()=>{if(me)refresh()},15000);
 if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));
