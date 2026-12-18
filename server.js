@@ -15,8 +15,6 @@ app.use(session({ secret, resave: false, saveUninitialized: false, cookie: { htt
 const rewardCents = () => Number(process.env.REWARD_PER_AD_CENTS || 1);
 const intervalMs = () => Number(process.env.AD_INTERVAL_SECONDS || 10) * 1000;
 const rewardsOn = () => process.env.REWARDS_ENABLED === 'true';
-const postbackRequired = () => process.env.POSTBACK_REQUIRED === 'true';
-const AD_TTL = 2 * 60 * 1000; // un anuncio iniciado caduca a los 2 min
 
 // ---------- Base de datos JSON (escritura atómica) ----------
 function load() {
@@ -48,7 +46,7 @@ app.get('/api/config', (req, res) => res.json({
   rewardsEnabled: rewardsOn(),
   adScriptUrl: process.env.AD_SCRIPT_URL || '',
   adZone: process.env.AD_ZONE || '',
-  adSdkFn: process.env.AD_SDK_FUNCTION || ''
+  adSdkFn: ''
 }));
 
 // ---------- Cuentas ----------
@@ -85,63 +83,25 @@ app.get('/api/dashboard', auth, (req, res) => {
 });
 
 // ---------- Anuncios ----------
-// Flujo: start (crea un anuncio pendiente) -> el navegador lo muestra -> complete (informa que se vio)
-// -> se acredita UNA sola vez. Si POSTBACK_REQUIRED=true además hace falta la confirmación del proveedor.
-function tryCredit(d, u, ad, now) {
-  if (ad.status !== 'pending' || !ad.clientDone) return false;
-  if (postbackRequired() && !ad.verified) return false;
-  ad.status = 'rewarded'; ad.rewardedAt = now;
-  const cents = rewardCents();
-  u.balanceCents += cents; u.totalEarnedCents += cents; u.adsCompleted++; u.lastRewardAt = now;
-  d.events.push({ id: uuid(), userId: u.id, adId: ad.id, at: new Date(now).toISOString(), status: 'rewarded', cents });
-  return true;
-}
-
-app.post('/api/ad/start', auth, (req, res) => {
-  const d = load(), u = d.users.find(x => x.id === req.session.user.id);
-  if (!u) return res.status(401).json({ error: 'Sesión inválida' });
-  if (!rewardsOn()) return res.status(403).json({ error: 'Las recompensas están desactivadas.' });
-  const now = Date.now(), wait = (u.lastRewardAt || 0) + intervalMs() - now;
-  if (wait > 0) return res.status(429).json({ error: 'Espera ' + Math.ceil(wait / 1000) + ' s para el siguiente anuncio.', waitSeconds: Math.ceil(wait / 1000) });
-  // Reutiliza el anuncio pendiente vigente (evita crear varios por doble toque); caduca los demás
-  let ad = d.ads.find(a => a.userId === u.id && a.status === 'pending' && now - a.startedAt < AD_TTL);
-  d.ads.filter(a => a.userId === u.id && a.status === 'pending' && now - a.startedAt >= AD_TTL).forEach(a => a.status = 'expired');
-  if (!ad) { ad = { id: uuid(), userId: u.id, startedAt: now, status: 'pending', clientDone: false, verified: false }; d.ads.push(ad); }
-  save(d);
-  res.json({ adId: ad.id, minSeconds: intervalMs() / 1000 });
+// Detección por presencia: la pestaña debe estar visible 10 s seguidos para sumar 1 recompensa.
+const attention=new Map();
+app.post('/api/ad/ping',auth,(req,res)=>{
+ const d=load(),u=d.users.find(x=>x.id===req.session.user.id);
+ if(!u)return res.status(401).json({error:'Sesión inválida'});
+ if(!rewardsOn())return res.json({progress:0});
+ const now=Date.now(),need=intervalMs();
+ if(!req.body.visible){attention.delete(u.id);return res.json({progress:0})}
+ let a=attention.get(u.id);
+ if(!a||now-a.last>6000)a={since:now,last:now};
+ a.last=now;attention.set(u.id,a);
+ const el=now-a.since;let credited=false;
+ if(el>=need&&now-(u.lastRewardAt||0)>=need){
+  const c=rewardCents();u.balanceCents+=c;u.totalEarnedCents+=c;u.adsCompleted++;u.lastRewardAt=now;
+  d.events.push({id:uuid(),userId:u.id,at:new Date(now).toISOString(),status:'rewarded',cents:c});
+  save(d);credited=true;a.since=now;
+ }
+ res.json({progress:Math.min(el,need)/need,credited,balanceCents:u.balanceCents});
 });
-
-app.post('/api/ad/complete', auth, (req, res) => {
-  const d = load(), u = d.users.find(x => x.id === req.session.user.id);
-  if (!u) return res.status(401).json({ error: 'Sesión inválida' });
-  const ad = d.ads.find(a => a.id === clean(req.body.adId) && a.userId === u.id);
-  if (!ad) return res.status(404).json({ error: 'Anuncio no encontrado.' });
-  if (ad.status !== 'pending') return res.status(409).json({ error: 'Este anuncio ya fue procesado.', status: ad.status });
-  const now = Date.now();
-  if (now - ad.startedAt > AD_TTL) { ad.status = 'expired'; save(d); return res.status(400).json({ error: 'El anuncio caducó. Inicia otro.' }) }
-  if (!req.body.shown) { ad.status = 'not-shown'; save(d); return res.status(400).json({ error: 'El anuncio no se mostró. No se acredita nada.' }) }
-  if (now - ad.startedAt < intervalMs()) return res.status(429).json({ error: 'El anuncio aún no terminó.' });
-  ad.clientDone = true;
-  const credited = tryCredit(d, u, ad, now);
-  save(d);
-  req.session.user = publicUser(u);
-  res.json({ credited, pendingVerification: !credited, balanceCents: u.balanceCents, message: credited ? 'Recompensa acreditada.' : 'Anuncio visto. Esperando confirmación del proveedor.' });
-});
-
-// El proveedor llama aquí (S2S) cuando confirma la vista: /api/postback/ad?id=<adId>&secret=<POSTBACK_SECRET>
-app.get('/api/postback/ad', (req, res) => {
-  const expected = process.env.POSTBACK_SECRET || '';
-  const got = String(req.query.secret || '');
-  const ok = expected && got.length === expected.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expected));
-  if (!ok) return res.status(403).send('forbidden');
-  const d = load(), ad = d.ads.find(a => a.id === clean(req.query.id));
-  if (!ad) return res.status(404).send('unknown');
-  ad.verified = true;
-  const u = d.users.find(x => x.id === ad.userId);
-  if (u) tryCredit(d, u, ad, Date.now());
-  save(d); res.send('ok');
-});
-
 // Ruta antigua: acreditaba +1 centavo con solo hacer clic. Ya no existe.
 app.post('/api/ad-slot', (req, res) => res.status(410).json({ error: 'Actualiza la página.' }));
 
